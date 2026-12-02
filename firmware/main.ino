@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <DHT.h>
 #include <ArduinoJson.h>
@@ -6,8 +7,7 @@
 // --- KONFIGURASI JARINGAN & API ---
 const char* ssid = "Wokwi-GUEST";
 const char* password = "";
-// Nanti diganti URL ngrok saat tes ke backend lokal
-const char* serverUrl = "https://your-tunnel-url.ngrok-free.app/api/ingest";
+const char* serverUrl = "http://unlighted-exalted-bullhorn.ngrok-free.dev/api/ingest";
 const char* machineId = "MC-01";
 const char* deviceKey = "key-mc01-secret-2026";
 
@@ -24,54 +24,54 @@ const char* deviceKey = "key-mc01-secret-2026";
 #define DHTTYPE DHT22
 DHT dht(PIN_DHT, DHTTYPE);
 
-// --- VARIABEL STATE & TELEMETRI ---
+// --- VARIABEL STATE & TELEMETRY ---
 String bootId = "";
-unsigned long seqNumber = 1;
+unsigned long seqNumber = 0;
 
 String currentState = "IDLE";
-String previousSentState = "";
 String currentReason = "";
+bool manualFault = false;
 
-bool faultButtonActive = false;
-bool isOverheat = false;
-float lastValidTemp = NAN;
-bool sensorOk = false;
+int outputDelta = 0;
+int rejectDelta = 0;
 
-unsigned long outputDelta = 0;
-unsigned long rejectDelta = 0;
-unsigned long lastCountTimestamp = 0;
+// --- DEBOUNCE TOMBOL ---
+bool lastCountState = HIGH;
+bool lastRejectState = HIGH;
+bool lastFaultState = HIGH;
+unsigned long lastDebounceCount = 0;
+unsigned long lastDebounceReject = 0;
+unsigned long lastDebounceFault = 0;
+const unsigned long debounceDelay = 50;
 
-// --- VARIABEL DEBOUNCE TOMBOL ---
-const unsigned long DEBOUNCE_MS = 50;
-bool lastBtnCount = HIGH, stableBtnCount = HIGH;
-unsigned long debounceCountTime = 0;
+// --- TIMER PENGIRIMAN ---
+unsigned long lastTelemetryTime = 0;
+const unsigned long telemetryInterval = 5000; // Kirim tiap 5 detik
 
-bool lastBtnReject = HIGH, stableBtnReject = HIGH;
-unsigned long debounceRejectTime = 0;
+// --- BUZZER ---
+bool buzzerActive = false;
+unsigned long buzzerEndTime = 0;
 
-bool lastBtnFault = HIGH, stableBtnFault = HIGH;
-unsigned long debounceFaultTime = 0;
+void triggerBuzzer(int durationMs) {
+  digitalWrite(PIN_BUZZER, HIGH);
+  buzzerActive = true;
+  buzzerEndTime = millis() + durationMs;
+}
 
-// --- TIMER NON-BLOCKING ---
-unsigned long lastDhtReadTime = 0;
-unsigned long lastTelemetrySendTime = 0;
-unsigned long lastWifiCheckTime = 0;
-unsigned long lastBuzzerToggleTime = 0;
-bool buzzerState = false;
+void updateOutputs(String state) {
+  digitalWrite(PIN_LED_G, state == "RUNNING" ? HIGH : LOW);
+  digitalWrite(PIN_LED_Y, state == "IDLE" ? HIGH : LOW);
+  digitalWrite(PIN_LED_R, state == "DOWN" ? HIGH : LOW);
+}
 
 String generateBootId() {
-  const char charset[] = "0123456789abcdef";
-  String res = "";
-  for (int i = 0; i < 8; i++) {
-    res += charset[random(0, 16)];
-  }
-  return res;
+  char buf[9];
+  sprintf(buf, "%08x", (uint32_t)esp_random());
+  return String(buf);
 }
 
 void setup() {
   Serial.begin(115200);
-  randomSeed(esp_random());
-  bootId = generateBootId();
 
   pinMode(PIN_COUNT, INPUT_PULLUP);
   pinMode(PIN_REJECT, INPUT_PULLUP);
@@ -83,142 +83,52 @@ void setup() {
   pinMode(PIN_BUZZER, OUTPUT);
 
   dht.begin();
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
+  bootId = generateBootId();
   Serial.println("Boot ID: " + bootId);
+
+  updateOutputs(currentState);
+
+  WiFi.begin(ssid, password);
+  Serial.print("[WIFI] Menghubungkan");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\n[WIFI] Terhubung! IP: " + WiFi.localIP().toString());
 }
 
-void handleButtons() {
-  unsigned long now = millis();
-
-  // 1. Tombol COUNT (Active LOW)
-  bool rawCount = digitalRead(PIN_COUNT);
-  if (rawCount != lastBtnCount) debounceCountTime = now;
-  if ((now - debounceCountTime) > DEBOUNCE_MS) {
-    if (rawCount != stableBtnCount) {
-      stableBtnCount = rawCount;
-      if (stableBtnCount == LOW) {
-        outputDelta++;
-        lastCountTimestamp = now;
-        Serial.println("[BTN] COUNT +1 -> Delta: " + String(outputDelta));
-      }
-    }
+bool sendTelemetry() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[HTTP] WiFi offline, tunda kirim seq=" + String(seqNumber + 1));
+    return false;
   }
-  lastBtnCount = rawCount;
 
-  // 2. Tombol REJECT (Active LOW)
-  bool rawReject = digitalRead(PIN_REJECT);
-  if (rawReject != lastBtnReject) debounceRejectTime = now;
-  if ((now - debounceRejectTime) > DEBOUNCE_MS) {
-    if (rawReject != stableBtnReject) {
-      stableBtnReject = rawReject;
-      if (stableBtnReject == LOW) {
-        rejectDelta++;
-        Serial.println("[BTN] REJECT +1 -> Delta: " + String(rejectDelta));
-      }
-    }
-  }
-  lastBtnReject = rawReject;
+  // Baca sensor DHT22
+  float temp = dht.readTemperature();
+  float hum = dht.readHumidity();
+  bool sensorOk = !isnan(temp) && !isnan(hum);
 
-  // 3. Tombol FAULT (Toggle saat ditekan)
-  bool rawFault = digitalRead(PIN_FAULT);
-  if (rawFault != lastBtnFault) debounceFaultTime = now;
-  if ((now - debounceFaultTime) > DEBOUNCE_MS) {
-    if (rawFault != stableBtnFault) {
-      stableBtnFault = rawFault;
-      if (stableBtnFault == LOW) {
-        faultButtonActive = !faultButtonActive;
-        Serial.println("[BTN] FAULT toggled -> " + String(faultButtonActive ? "ACTIVE" : "CLEARED"));
-      }
-    }
-  }
-  lastBtnFault = rawFault;
-}
-
-void handleDhtSensor() {
-  unsigned long now = millis();
-  if (now - lastDhtReadTime >= 2000) {
-    lastDhtReadTime = now;
-    float t = dht.readTemperature();
-    if (isnan(t)) {
-      sensorOk = false;
-      Serial.println("[SENSOR] Gagal membaca DHT22 (temperature_c = null)");
-    } else {
-      sensorOk = true;
-      lastValidTemp = t;
-      if (!isOverheat && t >= 70.0) {
-        isOverheat = true;
-      } else if (isOverheat && t < 65.0) {
-        isOverheat = false;
-      }
-    }
-  }
-}
-
-void evaluateMachineState() {
-  unsigned long now = millis();
-
-  if (faultButtonActive) {
+  // Evaluasi status mesin (Prioritas: Manual Fault -> Overheat -> Running/Idle)
+  if (manualFault) {
     currentState = "DOWN";
-    currentReason = "FAULT_BUTTON";
-  } else if (isOverheat) {
+    currentReason = "MANUAL_FAULT";
+  } else if (sensorOk && temp >= 70.0) {
     currentState = "DOWN";
     currentReason = "OVERHEAT";
-  } else if (lastCountTimestamp > 0 && (now - lastCountTimestamp) <= 15000) {
+    triggerBuzzer(1000);
+  } else if (outputDelta > 0 || rejectDelta > 0) {
     currentState = "RUNNING";
     currentReason = "";
   } else {
     currentState = "IDLE";
     currentReason = "";
   }
-}
 
-void updateOutputs() {
-  unsigned long now = millis();
+  updateOutputs(currentState);
 
-  digitalWrite(PIN_LED_G, currentState == "RUNNING" ? HIGH : LOW);
-  digitalWrite(PIN_LED_Y, currentState == "IDLE" ? HIGH : LOW);
-  digitalWrite(PIN_LED_R, currentState == "DOWN" ? HIGH : LOW);
+  seqNumber++;
 
-  if (currentState == "DOWN") {
-    if (now - lastBuzzerToggleTime >= 300) {
-      lastBuzzerToggleTime = now;
-      buzzerState = !buzzerState;
-      if (buzzerState) {
-        tone(PIN_BUZZER, 2000);
-      } else {
-        noTone(PIN_BUZZER);
-      }
-    }
-  } else {
-    buzzerState = false;
-    noTone(PIN_BUZZER);
-  }
-}
-
-void ensureWifiConnected() {
-  unsigned long now = millis();
-  if (WiFi.status() != WL_CONNECTED && (now - lastWifiCheckTime >= 5000)) {
-    lastWifiCheckTime = now;
-    Serial.println("[WIFI] Terputus, mencoba reconnect...");
-    WiFi.disconnect();
-    WiFi.begin(ssid, password);
-  }
-}
-
-bool sendTelemetry() {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("[HTTP] WiFi offline, tunda kirim seq=" + String(seqNumber));
-    return false;
-  }
-
-  HTTPClient http;
-  http.begin(serverUrl);
-  http.setTimeout(3000);
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-Key", deviceKey);
-
+  // Susun payload JSON
   StaticJsonDocument<256> doc;
   doc["machine_id"] = machineId;
   doc["boot_id"] = bootId;
@@ -235,43 +145,88 @@ bool sendTelemetry() {
   doc["reject_delta"] = rejectDelta;
 
   if (sensorOk) {
-    doc["temperature_c"] = round(lastValidTemp * 10.0) / 10.0;
+    doc["temp_c"] = round(temp * 10.0) / 10.0;
+    doc["rh_pct"] = round(hum * 10.0) / 10.0;
   } else {
-    doc["temperature_c"] = nullptr;
+    doc["temp_c"] = nullptr;
+    doc["rh_pct"] = nullptr;
   }
 
   String payload;
   serializeJson(doc, payload);
 
-  int httpCode = http.POST(payload);
-  http.end();
+  // Kirim via HTTPS (ngrok)
+WiFiClientSecure client;
+client.setInsecure();
 
-  if (httpCode >= 200 && httpCode < 300) {
-    Serial.println("[HTTP] Sukses kirim seq=" + String(seqNumber) + " | " + payload);
+  HTTPClient http;
+ http.begin(serverUrl);
+  http.setTimeout(10000);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Device-Key", deviceKey);
+  http.addHeader("ngrok-skip-browser-warning", "true");
+
+  int httpCode = http.POST(payload);
+
+  if (httpCode == 200 || httpCode == 201) {
+    Serial.println("[HTTP] Sukses (" + String(httpCode) + ") | seq=" + String(seqNumber) + " | " + payload);
+    // Reset delta hanya jika berhasil terkirim ke server
     outputDelta = 0;
     rejectDelta = 0;
-    seqNumber++;
-    previousSentState = currentState;
+    http.end();
     return true;
   } else {
     Serial.println("[HTTP] Gagal kirim (code=" + String(httpCode) + "), retry seq=" + String(seqNumber));
+    seqNumber--; // Kembalikan seq agar diulang pada pengiriman berikutnya
+    http.end();
     return false;
   }
 }
 
 void loop() {
-  ensureWifiConnected();
-  handleButtons();
-  handleDhtSensor();
-  evaluateMachineState();
-  updateOutputs();
-
   unsigned long now = millis();
-  bool stateChanged = (previousSentState != "" && currentState != previousSentState);
-  bool intervalReached = (now - lastTelemetrySendTime >= 10000);
 
-  if (stateChanged || intervalReached) {
-    lastTelemetrySendTime = now;
+  // Matikan buzzer jika durasi selesai
+  if (buzzerActive && now >= buzzerEndTime) {
+    digitalWrite(PIN_BUZZER, LOW);
+    buzzerActive = false;
+  }
+
+  // Baca tombol COUNT (Pin 19)
+  bool readingCount = digitalRead(PIN_COUNT);
+  if (readingCount == LOW && lastCountState == HIGH && (now - lastDebounceCount > debounceDelay)) {
+    outputDelta++;
+    lastDebounceCount = now;
+    triggerBuzzer(80);
+    Serial.println("[BTN] COUNT +1 -> Delta: " + String(outputDelta));
+  }
+  lastCountState = readingCount;
+
+  // Baca tombol REJECT (Pin 21)
+  bool readingReject = digitalRead(PIN_REJECT);
+  if (readingReject == LOW && lastRejectState == HIGH && (now - lastDebounceReject > debounceDelay)) {
+    rejectDelta++;
+    lastDebounceReject = now;
+    triggerBuzzer(150);
+    Serial.println("[BTN] REJECT +1 -> Delta: " + String(rejectDelta));
+  }
+  lastRejectState = readingReject;
+
+  // Baca tombol FAULT (Pin 22)
+  bool readingFault = digitalRead(PIN_FAULT);
+  if (readingFault == LOW && lastFaultState == HIGH && (now - lastDebounceFault > debounceDelay)) {
+    manualFault = !manualFault;
+    lastDebounceFault = now;
+    triggerBuzzer(300);
+    Serial.println(String("[BTN] FAULT toggled -> ") + (manualFault ? "ACTIVE" : "CLEARED"));
+    sendTelemetry(); // Kirim segera saat status FAULT berubah
+    lastTelemetryTime = now;
+  }
+  lastFaultState = readingFault;
+
+  // Pengiriman berkala setiap 5 detik
+  if (now - lastTelemetryTime >= telemetryInterval) {
+    lastTelemetryTime = now;
     sendTelemetry();
   }
 }
