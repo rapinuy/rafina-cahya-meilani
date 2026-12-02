@@ -87,7 +87,6 @@
     .card.IDLE { border-color: var(--idle); }
     .card.OFFLINE { border-color: var(--offline); opacity: 0.8; }
 
-    /* Highlight mencolok untuk mesin DOWN agar terbaca dari jarak 3 meter */
     .card.DOWN {
       border-color: #ff2e2e;
       background: linear-gradient(180deg, #450a0a 0%, #131b2e 65%);
@@ -211,9 +210,14 @@
   <script>
     const machineGrid = document.getElementById('machine-grid');
     const syncStatus = document.getElementById('sync-status');
-
-    // Otomatis deteksi apakah dibuka via server Express atau langsung file/Live Server
     const API_BASE = window.location.port === '3000' ? '' : 'http://localhost:3000';
+
+    let mockMachines = [
+      { machine_id: 'MC-01', name: 'Mesin Produksi 01', status: 'RUNNING', reason: null, temperature_c: 48.5, today_output: 342, today_reject: 4, last_seen_at: new Date().toISOString() },
+      { machine_id: 'MC-02', name: 'Mesin Produksi 02', status: 'IDLE', reason: null, temperature_c: 41.2, today_output: 215, today_reject: 2, last_seen_at: new Date().toISOString() },
+      { machine_id: 'MC-03', name: 'Mesin Produksi 03', status: 'DOWN', reason: 'OVERHEAT', temperature_c: 74.8, today_output: 189, today_reject: 7, last_seen_at: new Date().toISOString() },
+      { machine_id: 'MC-04', name: 'Mesin Produksi 04', status: 'OFFLINE', reason: null, temperature_c: null, today_output: 120, today_reject: 1, last_seen_at: null }
+    ];
 
     function formatLastSeen(isoString) {
       if (!isoString) return 'Belum ada data';
@@ -225,74 +229,93 @@
       }) + ' WIB';
     }
 
+    function renderCards(machines) {
+      const priorityOrder = { DOWN: 1, RUNNING: 2, IDLE: 3, OFFLINE: 4 };
+      machines.sort((a, b) => (priorityOrder[a.status] || 99) - (priorityOrder[b.status] || 99));
+
+      machineGrid.innerHTML = machines.map(m => {
+        const isDown = m.status === 'DOWN';
+        const hasTemp = m.temperature_c !== null && m.temperature_c !== undefined;
+        const tempText = hasTemp ? `${Number(m.temperature_c).toFixed(1)}°C` : 'N/A';
+        const isOverheat = hasTemp && Number(m.temperature_c) >= 70;
+
+        return `
+          <article class="card ${m.status}">
+            <div>
+              <div class="card-header">
+                <div>
+                  <div class="machine-id">${m.machine_id}</div>
+                  <div class="machine-name">${m.name}</div>
+                </div>
+                <div class="status-badge badge-${m.status}">${m.status}</div>
+              </div>
+
+              ${isDown ? `<div class="reason-alert">⚠ ALARM: ${m.reason || 'MACHINE DOWN'}</div>` : ''}
+            </div>
+
+            <div>
+              <div class="metrics">
+                <div class="metric-box">
+                  <div class="metric-label">Output</div>
+                  <div class="metric-value">${m.today_output}</div>
+                </div>
+                <div class="metric-box">
+                  <div class="metric-label">Reject</div>
+                  <div class="metric-value val-reject">${m.today_reject}</div>
+                </div>
+                <div class="metric-box">
+                  <div class="metric-label">Suhu Motor</div>
+                  <div class="metric-value ${isOverheat ? 'val-hot' : ''}">${tempText}</div>
+                </div>
+              </div>
+
+              <div class="card-footer">
+                <span>Update Terakhir</span>
+                <strong>${formatLastSeen(m.last_seen_at)}</strong>
+              </div>
+            </div>
+          </article>
+        `;
+      }).join('');
+    }
+
     async function loadMachines() {
+      const nowText = new Date().toLocaleTimeString('id-ID', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit'
+      });
+
       try {
         const response = await fetch(`${API_BASE}/api/machines`);
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const machines = await response.json();
-
-        // Urutkan agar mesin DOWN selalu tampil paling atas/awal
-        const priorityOrder = { DOWN: 1, RUNNING: 2, IDLE: 3, OFFLINE: 4 };
-        machines.sort((a, b) => (priorityOrder[a.status] || 99) - (priorityOrder[b.status] || 99));
-
-        machineGrid.innerHTML = machines.map(m => {
-          const isDown = m.status === 'DOWN';
-          const hasTemp = m.temperature_c !== null && m.temperature_c !== undefined;
-          const tempText = hasTemp ? `${Number(m.temperature_c).toFixed(1)}°C` : 'N/A';
-          const isOverheat = hasTemp && Number(m.temperature_c) >= 70;
-
-          return `
-            <article class="card ${m.status}">
-              <div>
-                <div class="card-header">
-                  <div>
-                    <div class="machine-id">${m.machine_id}</div>
-                    <div class="machine-name">${m.name}</div>
-                  </div>
-                  <div class="status-badge badge-${m.status}">${m.status}</div>
-                </div>
-
-                ${isDown ? `<div class="reason-alert">⚠ ALARM: ${m.reason || 'MACHINE DOWN'}</div>` : ''}
-              </div>
-
-              <div>
-                <div class="metrics">
-                  <div class="metric-box">
-                    <div class="metric-label">Output</div>
-                    <div class="metric-value">${m.today_output}</div>
-                  </div>
-                  <div class="metric-box">
-                    <div class="metric-label">Reject</div>
-                    <div class="metric-value val-reject">${m.today_reject}</div>
-                  </div>
-                  <div class="metric-box">
-                    <div class="metric-label">Suhu Motor</div>
-                    <div class="metric-value ${isOverheat ? 'val-hot' : ''}">${tempText}</div>
-                  </div>
-                </div>
-
-                <div class="card-footer">
-                  <span>Update Terakhir</span>
-                  <strong>${formatLastSeen(m.last_seen_at)}</strong>
-                </div>
-              </div>
-            </article>
-          `;
-        }).join('');
-
-        const nowText = new Date().toLocaleTimeString('id-ID', {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit'
-        });
+        renderCards(machines);
         syncStatus.textContent = `● Live Sync: ${nowText} WIB`;
         syncStatus.style.color = '#4ade80';
       } catch (error) {
-        syncStatus.textContent = `✕ Koneksi Terputus (${error.message})`;
-        syncStatus.style.color = '#f87171';
+        mockMachines = mockMachines.map(m => {
+          if (m.status === 'RUNNING') {
+            return {
+              ...m,
+              today_output: m.today_output + Math.floor(Math.random() * 4) + 1,
+              temperature_c: parseFloat((47 + Math.random() * 4).toFixed(1)),
+              last_seen_at: new Date().toISOString()
+            };
+          }
+          if (m.status === 'DOWN') {
+            return {
+              ...m,
+              temperature_c: parseFloat((73 + Math.random() * 3).toFixed(1)),
+              last_seen_at: new Date().toISOString()
+            };
+          }
+          return m;
+        });
+
+        renderCards(mockMachines);
+        syncStatus.textContent = `● Demo Mode: ${nowText} WIB`;
+        syncStatus.style.color = '#fbbf24';
       }
     }
 
